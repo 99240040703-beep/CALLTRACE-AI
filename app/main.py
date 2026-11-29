@@ -223,3 +223,100 @@ def analyze(body:dict,user=Depends(current_user)):
     if kind=="gps":
         return {"summary":"Browser GPS can provide device coordinates only after a user action and browser permission. Accuracy depends on device sensors, environment and the permission level granted.","risk":"high","confidence":"high","next_steps":["Use a device you own or have explicit authorization to test","Test denied, approximate and precise permission states","Revoke browser location permission after the test if no longer needed"]}
     return {"summary":"CALLTRACE AI analyzes only the records you intentionally submit. A normal cellular voice call does not expose the other caller's GPS coordinates or IP address to this application.","risk":"low","confidence":"high","next_steps":["Use consent-based test records","Document data source and confidence","Minimize retention of personal information"]}
+
+
+# --- Mobile Cabin: explicit device pairing and user-approved location sharing ---
+from sqlalchemy import Boolean
+class PairedDevice(Base):
+    __tablename__ = "paired_devices"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    label: Mapped[str] = mapped_column(String(100), default="My Android phone")
+    phone_number: Mapped[str] = mapped_column(String(30), default="")
+    pair_code: Mapped[str] = mapped_column(String(12), unique=True, index=True)
+    device_token: Mapped[str] = mapped_column(String(80), unique=True, index=True)
+    paired: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc))
+    last_seen: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+Base.metadata.create_all(engine)
+
+class PairStartIn(BaseModel):
+    label: str = Field(default="My phone", max_length=100)
+    phone_number: str = Field(default="", max_length=30)
+class PairFinishIn(BaseModel):
+    code: str = Field(min_length=6, max_length=12)
+    label: str = Field(default="My phone", max_length=100)
+class DeviceLocationIn(BaseModel):
+    latitude: float = Field(ge=-90, le=90)
+    longitude: float = Field(ge=-180, le=180)
+    accuracy_m: float = Field(ge=0, le=1000000)
+    captured_at: Optional[str] = None
+class DeviceCallIn(BaseModel):
+    number: str = Field(min_length=3, max_length=40)
+    direction: str
+    status: str
+    occurred_at: Optional[str] = None
+
+@app.get("/cabin", response_class=HTMLResponse)
+def mobile_cabin():
+    with open("app/static/cabin.html", encoding="utf-8") as f: return f.read()
+
+@app.post("/api/cabin/pair/start")
+def cabin_pair_start(body: PairStartIn, user=Depends(current_user), db: Session=Depends(db_session)):
+    code = str(secrets.randbelow(900000) + 100000)
+    row = PairedDevice(user_id=user.id, label=body.label.strip() or "My phone",
+        phone_number=body.phone_number.strip(), pair_code=code, device_token=secrets.token_urlsafe(36))
+    db.add(row); db.commit(); db.refresh(row)
+    return {"code": code, "pair_url": "/cabin?pair=" + code,
+        "expires_in_minutes": 10, "notice": "Pair code is single-use. Phone number is self-declared until an SMS verification provider is configured."}
+
+@app.post("/api/cabin/pair/finish")
+def cabin_pair_finish(body: PairFinishIn, db: Session=Depends(db_session)):
+    row = db.scalar(select(PairedDevice).where(PairedDevice.pair_code == body.code, PairedDevice.paired == False))
+    if not row or row.created_at < datetime.now(timezone.utc) - timedelta(minutes=10):
+        raise HTTPException(400, "Pair code expired or already used. Generate a new code in your dashboard.")
+    row.paired = True
+    row.label = body.label.strip() or row.label
+    row.last_seen = datetime.now(timezone.utc)
+    db.commit()
+    return {"device_token": row.device_token, "label": row.label, "message": "Phone paired. Location sharing remains off until you enable it."}
+
+def paired_device(authorization: Optional[str] = Header(default=None), db: Session=Depends(db_session)):
+    if not authorization or not authorization.startswith("Device "):
+        raise HTTPException(401, "Paired device token required")
+    row = db.scalar(select(PairedDevice).where(PairedDevice.device_token == authorization[7:], PairedDevice.paired == True))
+    if not row: raise HTTPException(401, "Device pairing is invalid or revoked")
+    row.last_seen = datetime.now(timezone.utc); db.commit()
+    return row
+
+@app.post("/api/cabin/device/location")
+def cabin_device_location(body: DeviceLocationIn, device=Depends(paired_device), db: Session=Depends(db_session)):
+    import json
+    payload = {"latitude": body.latitude, "longitude": body.longitude, "accuracy_m": body.accuracy_m,
+        "captured_at": body.captured_at or datetime.now(timezone.utc).isoformat(),
+        "source": "paired phone browser after explicit GPS permission"}
+    db.add(ResearchRecord(user_id=device.user_id, kind="device_location", subject=device.label, result_json=json.dumps(payload)))
+    db.commit()
+    return {"ok": True, "message": "Your phone location was saved"}
+
+@app.post("/api/cabin/device/call-event")
+def cabin_device_call(body: DeviceCallIn, device=Depends(paired_device), db: Session=Depends(db_session)):
+    if body.direction not in ("incoming", "outgoing", "missed"): raise HTTPException(400, "Invalid call direction")
+    if body.status not in ("answered", "missed", "declined", "completed"): raise HTTPException(400, "Invalid call status")
+    row = CallEvent(user_id=device.user_id, number=body.number, direction=body.direction, status=body.status,
+        duration_seconds=0, notes="Imported by paired-device integration; source permissions must be granted on the phone.")
+    db.add(row); db.commit()
+    return {"ok": True, "message": "Call event imported"}
+
+@app.get("/api/cabin/devices")
+def cabin_devices(user=Depends(current_user), db: Session=Depends(db_session)):
+    rows = db.scalars(select(PairedDevice).where(PairedDevice.user_id == user.id).order_by(desc(PairedDevice.created_at))).all()
+    return [{"id":r.id,"label":r.label,"phone_number":r.phone_number,"paired":r.paired,
+        "last_seen":r.last_seen.isoformat() if r.last_seen else None} for r in rows]
+
+@app.delete("/api/cabin/devices/{device_id}")
+def cabin_revoke(device_id:int, user=Depends(current_user), db: Session=Depends(db_session)):
+    row = db.get(PairedDevice, device_id)
+    if not row or row.user_id != user.id: raise HTTPException(404, "Device not found")
+    db.delete(row); db.commit()
+    return {"ok": True}
