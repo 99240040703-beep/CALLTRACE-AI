@@ -18,3 +18,5 @@ async function refreshCalls(){
 }
 el('refreshCalls').onclick=refreshCalls;
 el('logout').onclick=()=>{localStorage.removeItem('ct_token');location.href='/'};
+
+el('createShareInvite').onclick=async()=>{try{const d=await request('/api/cabin/share/invite',{method:'POST',body:JSON.stringify({})});el('shareInviteResult').textContent='Share invitation code: '+d.code+' · Send this to the participant. It is single-use.'}catch(e){el('shareInviteResult').textContent=e.message}};
