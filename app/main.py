@@ -273,7 +273,7 @@ def cabin_pair_start(body: PairStartIn, user=Depends(current_user), db: Session=
 @app.post("/api/cabin/pair/finish")
 def cabin_pair_finish(body: PairFinishIn, db: Session=Depends(db_session)):
     row = db.scalar(select(PairedDevice).where(PairedDevice.pair_code == body.code, PairedDevice.paired == False))
-    if not row or row.created_at < datetime.now(timezone.utc) - timedelta(minutes=10):
+    if not row or (row.created_at.replace(tzinfo=timezone.utc) if row.created_at.tzinfo is None else row.created_at) < datetime.now(timezone.utc) - timedelta(minutes=10):
         raise HTTPException(400, "Pair code expired or already used. Generate a new code in your dashboard.")
     row.paired = True
     row.label = body.label.strip() or row.label
