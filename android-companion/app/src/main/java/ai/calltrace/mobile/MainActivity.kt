@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.Activity
 import android.content.ContentResolver
 import android.content.pm.PackageManager
+import android.content.Intent
 import android.database.ContentObserver
 import android.net.Uri
 import android.os.Bundle
@@ -43,8 +44,25 @@ class MainActivity : Activity() {
         root.addView(Button(this).apply { text = "Pair with CALLTRACE"; setOnClickListener { pair() } })
         root.addView(Button(this).apply { text = "Enable call event import"; setOnClickListener { requestCallPermissions() } })
         root.addView(Button(this).apply { text = "Stop call event import"; setOnClickListener { stopObserver(); status.text = "Call event import stopped." } })
+        root.addView(Button(this).apply { text = "Start my live location sharing"; setOnClickListener { startMyLocation() } })
+        root.addView(Button(this).apply { text = "Stop my live location sharing"; setOnClickListener { stopService(Intent(this@MainActivity, LocationShareService::class.java)); status.text = "Location sharing stopped." } })
         root.addView(status)
         setContentView(root)
+    }
+
+    private fun startMyLocation() {
+        if (!prefs.contains("device_token")) { status.text = "Pair this phone first."; return }
+        val needed = arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
+            .filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+        if (needed.isNotEmpty()) { requestPermissions(needed.toTypedArray(), 42); return }
+        beginLocationService()
+    }
+    private fun beginLocationService() {
+        val intent = Intent(this, LocationShareService::class.java)
+        intent.putExtra("server", prefs.getString("server", ""))
+        intent.putExtra("device_token", prefs.getString("device_token", ""))
+        try { startForegroundService(intent); status.text = "Your location sharing is ON. Use Stop to end it." }
+        catch (e: Exception) { status.text = "Could not start location sharing: " + e.message }
     }
 
     private fun pair() {
@@ -73,6 +91,10 @@ class MainActivity : Activity() {
         if (requestCode == 41) {
             if (checkSelfPermission(Manifest.permission.READ_CALL_LOG) == PackageManager.PERMISSION_GRANTED) startObserver()
             else status.text = "Call-log permission was not granted. No call events will be imported."
+        } else if (requestCode == 42) {
+            if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
+                checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED) beginLocationService()
+            else status.text = "Location permission denied. No location will be shared."
         }
     }
 
