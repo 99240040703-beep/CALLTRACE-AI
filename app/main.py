@@ -43,6 +43,7 @@ class CallEvent(Base):
     status: Mapped[str] = mapped_column(String(20))
     duration_seconds: Mapped[int] = mapped_column(Integer, default=0)
     notes: Mapped[str] = mapped_column(Text, default="")
+    contact_name: Mapped[str] = mapped_column(String(120), default="")
     occurred_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc))
 class ResearchRecord(Base):
     __tablename__ = "research_records"
@@ -54,6 +55,10 @@ class ResearchRecord(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc))
 
 Base.metadata.create_all(engine)
+from sqlalchemy import inspect, text as sql_text
+if "contact_name" not in {c["name"] for c in inspect(engine).get_columns("call_events")}:
+    with engine.begin() as conn:
+        conn.execute(sql_text("ALTER TABLE call_events ADD COLUMN contact_name VARCHAR(120) NOT NULL DEFAULT ''"))
 app = FastAPI(title="CALLTRACE AI", version="1.0.0", description="Consent-based call intelligence and geolocation security research.")
 app.mount("/static", StaticFiles(directory="app/static"), name="static")
 
@@ -141,7 +146,7 @@ def dashboard(user=Depends(current_user), db: Session=Depends(db_session)):
 @app.get("/api/calls")
 def list_calls(user=Depends(current_user), db: Session=Depends(db_session)):
     rows=db.scalars(select(CallEvent).where(CallEvent.user_id==user.id).order_by(desc(CallEvent.occurred_at))).all()
-    return [{"id":r.id,"number":r.number,"direction":r.direction,"status":r.status,"duration_seconds":r.duration_seconds,"notes":r.notes,"occurred_at":r.occurred_at.isoformat()} for r in rows]
+    return [{"id":r.id,"number":r.number,"contact_name":r.contact_name,"direction":r.direction,"status":r.status,"duration_seconds":r.duration_seconds,"notes":r.notes,"occurred_at":r.occurred_at.isoformat()} for r in rows]
 
 @app.post("/api/calls")
 def add_call(body: CallIn, user=Depends(current_user), db: Session=Depends(db_session)):
@@ -253,8 +258,10 @@ class DeviceLocationIn(BaseModel):
     captured_at: Optional[str] = None
 class DeviceCallIn(BaseModel):
     number: str = Field(min_length=3, max_length=40)
+    contact_name: str = Field(default="", max_length=120)
     direction: str
     status: str
+    duration_seconds: int = Field(default=0, ge=0, le=86400)
     occurred_at: Optional[str] = None
 
 @app.get("/cabin", response_class=HTMLResponse)
@@ -303,8 +310,8 @@ def cabin_device_location(body: DeviceLocationIn, device=Depends(paired_device),
 def cabin_device_call(body: DeviceCallIn, device=Depends(paired_device), db: Session=Depends(db_session)):
     if body.direction not in ("incoming", "outgoing", "missed"): raise HTTPException(400, "Invalid call direction")
     if body.status not in ("answered", "missed", "declined", "completed"): raise HTTPException(400, "Invalid call status")
-    row = CallEvent(user_id=device.user_id, number=body.number, direction=body.direction, status=body.status,
-        duration_seconds=0, notes="Imported by paired-device integration; source permissions must be granted on the phone.")
+    row = CallEvent(user_id=device.user_id, number=body.number, contact_name=body.contact_name.strip(), direction=body.direction, status=body.status,
+        duration_seconds=body.duration_seconds, notes="Imported by paired-device integration after phone permissions were granted.", occurred_at=datetime.fromisoformat(body.occurred_at.replace("Z","+00:00")) if body.occurred_at else datetime.now(timezone.utc))
     db.add(row); db.commit()
     return {"ok": True, "message": "Call event imported"}
 
