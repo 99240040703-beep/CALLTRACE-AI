@@ -245,6 +245,9 @@ class PairedDevice(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc))
     last_seen: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
 Base.metadata.create_all(engine)
+if "shared_with_user_id" not in {c["name"] for c in inspect(engine).get_columns("paired_devices")}:
+    with engine.begin() as conn:
+        conn.execute(sql_text("ALTER TABLE paired_devices ADD COLUMN shared_with_user_id INTEGER REFERENCES users(id)"))
 
 class PairStartIn(BaseModel):
     label: str = Field(default="My phone", max_length=100)
