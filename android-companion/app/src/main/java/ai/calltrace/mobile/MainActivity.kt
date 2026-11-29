@@ -30,6 +30,7 @@ class MainActivity : Activity() {
     private lateinit var server: EditText
     private lateinit var code: EditText
     private lateinit var status: TextView
+    private lateinit var shareCode: EditText
     private var observer: ContentObserver? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -41,6 +42,9 @@ class MainActivity : Activity() {
         code = EditText(this).apply { hint = "One-time pairing code"; inputType = 2 }
         status = TextView(this).apply { text = if (prefs.contains("device_token")) "Device paired. Call monitoring is OFF." else "Not paired." }
         root.addView(server); root.addView(code)
+        shareCode = EditText(this).apply { hint = "Optional second-person share invitation code" }
+        root.addView(shareCode)
+        root.addView(Button(this).apply { text = "Accept location sharing invitation"; setOnClickListener { acceptShareInvite() } })
         root.addView(Button(this).apply { text = "Pair with CALLTRACE"; setOnClickListener { pair() } })
         root.addView(Button(this).apply { text = "Enable call event import"; setOnClickListener { requestCallPermissions() } })
         root.addView(Button(this).apply { text = "Stop call event import"; setOnClickListener { stopObserver(); status.text = "Call event import stopped." } })
@@ -63,6 +67,29 @@ class MainActivity : Activity() {
         intent.putExtra("device_token", prefs.getString("device_token", ""))
         try { startForegroundService(intent); status.text = "Your location sharing is ON. Use Stop to end it." }
         catch (e: Exception) { status.text = "Could not start location sharing: " + e.message }
+    }
+
+    private fun acceptShareInvite() {
+        val token = prefs.getString("device_token", "") ?: ""
+        val invite = shareCode.text.toString().trim()
+        if (token.isBlank() || invite.isBlank()) { status.text = "Pair this phone first and enter the invitation code."; return }
+        worker.execute {
+            try {
+                val base = prefs.getString("server", "")!!
+                val connection = (URL("$base/api/cabin/device/share/accept").openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"; connectTimeout = 15000; readTimeout = 15000; doOutput = true
+                    setRequestProperty("Content-Type", "application/json")
+                    setRequestProperty("Authorization", "Device $token")
+                }
+                connection.outputStream.use { it.write(JSONObject().put("code", invite).toString().toByteArray(Charsets.UTF_8)) }
+                val codeResult = connection.responseCode
+                val stream = if (codeResult in 200..299) connection.inputStream else connection.errorStream
+                val response = stream.bufferedReader().use { it.readText() }
+                connection.disconnect()
+                if (codeResult !in 200..299) throw IllegalStateException(response)
+                runOnUiThread { status.text = "Invitation accepted. Location is not shared until the phone owner taps Start." }
+            } catch (e: Exception) { runOnUiThread { status.text = "Could not accept invitation: " + e.message } }
+        }
     }
 
     private fun pair() {
