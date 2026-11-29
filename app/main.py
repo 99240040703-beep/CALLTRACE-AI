@@ -241,6 +241,7 @@ class PairedDevice(Base):
     pair_code: Mapped[str] = mapped_column(String(12), unique=True, index=True)
     device_token: Mapped[str] = mapped_column(String(80), unique=True, index=True)
     paired: Mapped[bool] = mapped_column(Boolean, default=False)
+    shared_with_user_id: Mapped[Optional[int]] = mapped_column(ForeignKey("users.id"), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc))
     last_seen: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
 Base.metadata.create_all(engine)
@@ -256,6 +257,9 @@ class DeviceLocationIn(BaseModel):
     longitude: float = Field(ge=-180, le=180)
     accuracy_m: float = Field(ge=0, le=1000000)
     captured_at: Optional[str] = None
+class ShareAcceptIn(BaseModel):
+    code: str = Field(min_length=8, max_length=32)
+
 class DeviceCallIn(BaseModel):
     number: str = Field(min_length=3, max_length=40)
     contact_name: str = Field(default="", max_length=120)
@@ -296,13 +300,41 @@ def paired_device(authorization: Optional[str] = Header(default=None), db: Sessi
     row.last_seen = datetime.now(timezone.utc); db.commit()
     return row
 
+class LocationShareInvite(Base):
+    __tablename__ = "location_share_invites"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    owner_user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    code: Mapped[str] = mapped_column(String(32), unique=True, index=True)
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc))
+Base.metadata.create_all(engine)
+
+@app.post("/api/cabin/share/invite")
+def create_location_invite(user=Depends(current_user), db: Session=Depends(db_session)):
+    code = secrets.token_urlsafe(12)
+    db.add(LocationShareInvite(owner_user_id=user.id, code=code))
+    db.commit()
+    return {"code": code, "message": "Share invitation created. The other person must pair their own phone and accept this invitation."}
+
+@app.post("/api/cabin/device/share/accept")
+def accept_location_invite(body: ShareAcceptIn, device=Depends(paired_device), db: Session=Depends(db_session)):
+    invite = db.scalar(select(LocationShareInvite).where(LocationShareInvite.code == body.code, LocationShareInvite.active == True))
+    if not invite: raise HTTPException(404, "Invitation is invalid or revoked")
+    if invite.owner_user_id == device.user_id: raise HTTPException(400, "Use a different account for the invited participant")
+    device.shared_with_user_id = invite.owner_user_id
+    db.commit()
+    invite.active = False
+    db.commit()
+    return {"ok": True, "message": "Location sharing linked. This phone's owner can stop sharing at any time."}
+
 @app.post("/api/cabin/device/location")
 def cabin_device_location(body: DeviceLocationIn, device=Depends(paired_device), db: Session=Depends(db_session)):
     import json
     payload = {"latitude": body.latitude, "longitude": body.longitude, "accuracy_m": body.accuracy_m,
         "captured_at": body.captured_at or datetime.now(timezone.utc).isoformat(),
         "source": "paired phone browser after explicit GPS permission"}
-    db.add(ResearchRecord(user_id=device.user_id, kind="device_location", subject=device.label, result_json=json.dumps(payload)))
+    target_user_id = device.shared_with_user_id or device.user_id
+    db.add(ResearchRecord(user_id=target_user_id, kind="device_location", subject=device.label + (" (shared participant)" if device.shared_with_user_id else ""), result_json=json.dumps(payload)))
     db.commit()
     return {"ok": True, "message": "Your phone location was saved"}
 
